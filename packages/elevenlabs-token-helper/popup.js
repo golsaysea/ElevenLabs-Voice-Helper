@@ -35,6 +35,10 @@ let appState = {
   linkedDirHandle: null,
   folderScanCache: null,
   voicesList: [],
+  multiVoiceEnabled: false,
+  multiVoiceIds: [],
+  autoVoiceSubfolder: true,
+  includeVoiceInName: false,
   hiddenVoiceIds: [],
   dedupeVoiceSelect: true,
   selectedVoiceCleanupIds: new Set(),
@@ -67,6 +71,16 @@ const DOM = {
   saveManualTokenBtn: document.getElementById('saveManualTokenBtn'),
   voiceSelect: document.getElementById('voiceSelect'),
   refreshVoices: document.getElementById('refreshVoices'),
+  multiVoiceToggle: document.getElementById('multiVoiceToggle'),
+  multiVoicePanel: document.getElementById('multiVoicePanel'),
+  multiVoiceSearch: document.getElementById('multiVoiceSearch'),
+  multiVoiceList: document.getElementById('multiVoiceList'),
+  multiVoiceSummary: document.getElementById('multiVoiceSummary'),
+  multiVoiceSelectAllBtn: document.getElementById('multiVoiceSelectAllBtn'),
+  multiVoiceClearBtn: document.getElementById('multiVoiceClearBtn'),
+  multiVoiceSyncCurBtn: document.getElementById('multiVoiceSyncCurBtn'),
+  autoVoiceSubfolder: document.getElementById('autoVoiceSubfolder'),
+  includeVoiceInName: document.getElementById('includeVoiceInName'),
   cleanVoicesBtn: document.getElementById('cleanVoicesBtn'),
   voiceCleanupModal: document.getElementById('voiceCleanupModal'),
   closeVoiceCleanupBtn: document.getElementById('closeVoiceCleanupBtn'),
@@ -272,6 +286,68 @@ function initEventListeners() {
         if (err && err.name === 'AbortError') return;
         showExportFolderStatus(`❌ 选择文件夹失败：${err.message || '未获得权限'}`);
       }
+    });
+  }
+  if (DOM.multiVoiceToggle) {
+    DOM.multiVoiceToggle.addEventListener('change', () => {
+      appState.multiVoiceEnabled = Boolean(DOM.multiVoiceToggle.checked);
+      if (appState.multiVoiceEnabled) {
+        if (!appState.multiVoiceIds.length && DOM.voiceSelect && DOM.voiceSelect.value) {
+          const cur = DOM.voiceSelect.value;
+          if (!cur.includes('失败') && !cur.includes('等待')) appState.multiVoiceIds = [cur];
+        }
+        if (DOM.includeVoiceInName && !DOM.includeVoiceInName.checked && appState.includeVoiceInName === false) {
+          appState.includeVoiceInName = true;
+          DOM.includeVoiceInName.checked = true;
+        }
+      }
+      saveHelperMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
+  }
+  if (DOM.autoVoiceSubfolder) {
+    DOM.autoVoiceSubfolder.addEventListener('change', () => {
+      appState.autoVoiceSubfolder = Boolean(DOM.autoVoiceSubfolder.checked);
+      saveHelperMultiVoicePrefs();
+    });
+  }
+  if (DOM.includeVoiceInName) {
+    DOM.includeVoiceInName.addEventListener('change', () => {
+      appState.includeVoiceInName = Boolean(DOM.includeVoiceInName.checked);
+      saveHelperMultiVoicePrefs();
+    });
+  }
+  if (DOM.multiVoiceSearch) {
+    DOM.multiVoiceSearch.addEventListener('input', renderMultiVoiceControls);
+  }
+  if (DOM.multiVoiceSelectAllBtn) {
+    DOM.multiVoiceSelectAllBtn.addEventListener('click', () => {
+      const checkboxes = DOM.multiVoiceList && typeof DOM.multiVoiceList.querySelectorAll === 'function'
+        ? DOM.multiVoiceList.querySelectorAll('input[type="checkbox"]')
+        : [];
+      const next = new Set(appState.multiVoiceIds || []);
+      for (const cb of checkboxes) if (cb.value) next.add(cb.value);
+      appState.multiVoiceIds = [...next];
+      saveHelperMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
+  }
+  if (DOM.multiVoiceClearBtn) {
+    DOM.multiVoiceClearBtn.addEventListener('click', () => {
+      appState.multiVoiceIds = [];
+      saveHelperMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
+  }
+  if (DOM.multiVoiceSyncCurBtn) {
+    DOM.multiVoiceSyncCurBtn.addEventListener('click', () => {
+      const cur = DOM.voiceSelect && DOM.voiceSelect.value;
+      if (!cur || cur.includes('失败') || cur.includes('等待')) return;
+      const next = new Set(appState.multiVoiceIds || []);
+      next.add(cur);
+      appState.multiVoiceIds = [...next];
+      saveHelperMultiVoicePrefs();
+      renderMultiVoiceControls();
     });
   }
 
@@ -483,14 +559,51 @@ async function ensureHelperDirPermission(handle, mode = 'readwrite', promptUser 
   } catch (_) { return false; }
 }
 
+function sanitizeHelperPathSegment(name, fallback = 'voice') {
+  const clean = String(name || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+|[. ]+$/g, '')
+    .trim()
+    .slice(0, 36)
+    .replace(/^\.+|[. ]+$/g, '');
+  if (!clean || clean === '.' || clean === '..') return fallback;
+  return /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(clean) ? `_${clean}` : clean;
+}
+
+async function resolveHelperVoiceSubDirHandle(rootHandle, voiceName) {
+  if (!rootHandle) return null;
+  if (typeof rootHandle.getDirectoryHandle !== 'function') return rootHandle;
+  const dirName = sanitizeHelperPathSegment(voiceName, 'voice');
+  return await rootHandle.getDirectoryHandle(dirName, { create: true });
+}
+
 async function loadFolderSeqSettings() {
   try {
-    const data = await chrome.storage.local.get('continueFolderSeq');
+    const data = await chrome.storage.local.get([
+      'continueFolderSeq',
+      'multiVoiceEnabled',
+      'multiVoiceIds',
+      'autoVoiceSubfolder',
+      'includeVoiceInName'
+    ]);
     appState.continueFolderSeq = data?.continueFolderSeq !== false;
+    appState.multiVoiceEnabled = Boolean(data?.multiVoiceEnabled);
+    appState.multiVoiceIds = Array.isArray(data?.multiVoiceIds) ? data.multiVoiceIds.filter(v => typeof v === 'string' && v.trim()) : [];
+    appState.autoVoiceSubfolder = data?.autoVoiceSubfolder !== false;
+    appState.includeVoiceInName = Boolean(data?.includeVoiceInName);
   } catch (_) {
     appState.continueFolderSeq = true;
+    appState.multiVoiceEnabled = false;
+    appState.multiVoiceIds = [];
+    appState.autoVoiceSubfolder = true;
+    appState.includeVoiceInName = false;
   }
   if (DOM.continueFolderSeq) DOM.continueFolderSeq.checked = appState.continueFolderSeq;
+  if (DOM.multiVoiceToggle) DOM.multiVoiceToggle.checked = appState.multiVoiceEnabled;
+  if (DOM.autoVoiceSubfolder) DOM.autoVoiceSubfolder.checked = appState.autoVoiceSubfolder;
+  if (DOM.includeVoiceInName) DOM.includeVoiceInName.checked = appState.includeVoiceInName;
+  if (DOM.multiVoicePanel && DOM.multiVoicePanel.classList) DOM.multiVoicePanel.classList.toggle('hidden', !appState.multiVoiceEnabled);
   try {
     const handle = await helperIdbHandleOp('readonly', s => s.get('output_dir'));
     if (handle && typeof handle === 'object' && handle.name) {
@@ -509,14 +622,16 @@ async function clearLinkedDirectoryHandle(silent = false) {
   await refreshFolderSeqHint();
 }
 
-async function scanCurrentFolderSequence() {
-  const relDir = `ElevenLabs_Pro/${getExportSubFolder()}`;
-  if (appState.linkedDirHandle) {
-    const ok = await ensureHelperDirPermission(appState.linkedDirHandle, 'read', false);
-    if (!ok) return { source: 'local_locked', dirName: appState.linkedDirHandle.name, maxIndex: 0, padWidth: 3, nextIndex: 1 };
+async function scanCurrentFolderSequence(overrideSubFolder = null, overrideDirHandle = null) {
+  const effectiveSub = overrideSubFolder !== null ? overrideSubFolder : getExportSubFolder();
+  const effectiveHandle = overrideDirHandle !== null ? overrideDirHandle : appState.linkedDirHandle;
+  const relDir = `ElevenLabs_Pro/${effectiveSub}`;
+  if (effectiveHandle) {
+    const ok = await ensureHelperDirPermission(effectiveHandle, 'read', false);
+    if (!ok) return { source: 'local_locked', dirName: effectiveHandle.name, maxIndex: 0, padWidth: 3, nextIndex: 1 };
     const names = [];
-    for await (const entry of appState.linkedDirHandle.values()) if (entry && entry.kind === 'file' && entry.name) names.push(entry.name);
-    return { source: 'local', dirName: appState.linkedDirHandle.name, ...scanFolderSequences(names, '', 3) };
+    for await (const entry of effectiveHandle.values()) if (entry && entry.kind === 'file' && entry.name) names.push(entry.name);
+    return { source: 'local', dirName: effectiveHandle.name, ...scanFolderSequences(names, '', 3) };
   }
   try {
     const items = await chrome.downloads.search({ exists: true, state: 'complete' });
@@ -1069,6 +1184,109 @@ function renderVoiceSelectOptions() {
   if (previousValue && addedVoiceIds.has(previousValue)) {
     DOM.voiceSelect.value = previousValue;
   }
+  renderMultiVoiceControls();
+}
+
+function saveHelperMultiVoicePrefs() {
+  try {
+    chrome.storage.local.set({
+      multiVoiceEnabled: Boolean(appState.multiVoiceEnabled),
+      multiVoiceIds: Array.isArray(appState.multiVoiceIds) ? appState.multiVoiceIds : [],
+      autoVoiceSubfolder: appState.autoVoiceSubfolder !== false,
+      includeVoiceInName: Boolean(appState.includeVoiceInName)
+    });
+  } catch (_) {}
+}
+
+function resolveHelperVoiceName(voiceId) {
+  const id = String(voiceId || '').trim();
+  if (!id) return '';
+  const match = (Array.isArray(appState.voicesList) ? appState.voicesList : []).find(v => v && v.voice_id === id);
+  if (match && match.name) return String(match.name);
+  if (DOM.voiceSelect && DOM.voiceSelect.options) {
+    const opt = Array.from(DOM.voiceSelect.options).find(o => o.value === id);
+    if (opt && opt.textContent) return opt.textContent.replace(/\s*\(#\d+\s*·.*\)$/, '').trim();
+  }
+  return id;
+}
+
+function getSelectedHelperMultiVoiceTargets() {
+  const ids = Array.isArray(appState.multiVoiceIds) ? appState.multiVoiceIds : [];
+  const seen = new Set();
+  const out = [];
+  for (const rawId of ids) {
+    const id = String(rawId || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ voiceId: id, voiceName: resolveHelperVoiceName(id) || id });
+  }
+  return out;
+}
+
+function renderMultiVoiceControls() {
+  if (!DOM.multiVoiceList || !DOM.multiVoiceSummary) return;
+  if (DOM.multiVoicePanel && DOM.multiVoicePanel.classList) {
+    DOM.multiVoicePanel.classList.toggle('hidden', !appState.multiVoiceEnabled);
+  }
+  const checkedSet = new Set(Array.isArray(appState.multiVoiceIds) ? appState.multiVoiceIds : []);
+  const hiddenSet = new Set(Array.isArray(appState.hiddenVoiceIds) ? appState.hiddenVoiceIds : []);
+  const query = DOM.multiVoiceSearch && DOM.multiVoiceSearch.value ? DOM.multiVoiceSearch.value.trim().toLowerCase() : '';
+  const rawList = (Array.isArray(appState.voicesList) ? appState.voicesList : []).filter(v => v && v.voice_id && !hiddenSet.has(v.voice_id));
+  const items = [];
+  const seen = new Set();
+  for (const v of rawList) {
+    if (seen.has(v.voice_id)) continue;
+    seen.add(v.voice_id);
+    items.push({ id: v.voice_id, name: String(v.name || v.voice_id), category: v.category || '' });
+  }
+  for (const id of checkedSet) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      items.unshift({ id, name: resolveHelperVoiceName(id) || id, category: 'custom' });
+    }
+  }
+  items.sort((a, b) => (a.category === 'premade' ? 1 : 0) - (b.category === 'premade' ? 1 : 0) || a.name.localeCompare(b.name));
+  const visible = items.filter(item => !query || checkedSet.has(item.id) || item.name.toLowerCase().includes(query) || item.id.toLowerCase().includes(query));
+  if (typeof DOM.multiVoiceList.replaceChildren === 'function') DOM.multiVoiceList.replaceChildren();
+  else DOM.multiVoiceList.innerHTML = '';
+  if (!visible.length) {
+    const tip = document.createElement('div');
+    tip.className = 'empty-tip';
+    tip.textContent = items.length ? '无匹配声音' : '暂无可用声音，请先刷新列表';
+    if (typeof DOM.multiVoiceList.appendChild === 'function') DOM.multiVoiceList.appendChild(tip);
+  } else if (typeof DOM.multiVoiceList.appendChild === 'function') {
+    for (const item of visible) {
+      const row = document.createElement('div');
+      const isChecked = checkedSet.has(item.id);
+      row.className = 'multi-voice-item' + (isChecked ? ' checked' : '');
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = item.id;
+      cb.checked = isChecked;
+      if (typeof cb.addEventListener === 'function') {
+        cb.addEventListener('change', () => {
+          const next = new Set(appState.multiVoiceIds || []);
+          if (cb.checked) next.add(item.id);
+          else next.delete(item.id);
+          appState.multiVoiceIds = [...next];
+          saveHelperMultiVoicePrefs();
+          renderMultiVoiceControls();
+        });
+      }
+      const span = document.createElement('span');
+      span.className = 'multi-voice-name';
+      span.textContent = (item.category === 'premade' ? '' : '★ ') + item.name;
+      span.title = `${item.name} (${item.id})`;
+      label.appendChild(cb);
+      label.appendChild(span);
+      row.appendChild(label);
+      DOM.multiVoiceList.appendChild(row);
+    }
+  }
+  const selectedCount = getSelectedHelperMultiVoiceTargets().length;
+  DOM.multiVoiceSummary.textContent = appState.multiVoiceEnabled ? `已选 ${selectedCount} 个声音` : '单声模式';
+  updateStats();
 }
 
 function buildAuthHeaders(auth, extraHeaders = {}) {
@@ -1891,6 +2109,12 @@ function updateStats() {
     DOM.totalCharsDisplay.style.color = 'inherit';
   }
 
+  if (DOM.generateBtn) {
+    const voiceCount = appState.multiVoiceEnabled ? getSelectedHelperMultiVoiceTargets().length : 1;
+    DOM.generateBtn.textContent = (appState.multiVoiceEnabled && voiceCount > 0 && drafts.length > 0)
+      ? `🚀 开始多声音生成 (${voiceCount}声·共${drafts.length * voiceCount}条)`
+      : (appState.multiVoiceEnabled ? `🚀 开始多声音生成 (${voiceCount}声)` : '🚀 开始批量生成');
+  }
   chrome.storage.local.set({ savedDrafts: drafts });
 }
 
@@ -2050,7 +2274,7 @@ async function prepareGenerationItem(text, index, context) {
   };
 }
 
-function buildAudioFilename(text, index, padWidth = 3) {
+function buildAudioFilename(text, index, padWidth = 3, voiceName = '') {
   // 剥离最开头的 [...] 风格/情绪标签后，取第一行中的第一句话；没有句末标点时使用整行。
   const cleanedText = String(text || '').replace(/^(?:\s*\[[^\]\n]{1,300}\]\s*)+/, '').replace(/\[[^\]\n]{1,80}\]\s*/g, '').trim() || String(text || '').trim();
   const firstLine = cleanedText.split(/\r?\n/)[0];
@@ -2062,7 +2286,9 @@ function buildAudioFilename(text, index, padWidth = 3) {
     .slice(0, 80)
     .join('')
     .replace(/[. ]+$/g, '') || '文案';
-  return `${formatSeqNum(index, padWidth)}_${safeSentence}.mp3`;
+  const safeVoice = voiceName ? sanitizeHelperPathSegment(voiceName, '') : '';
+  const voicePart = safeVoice ? `${safeVoice}_` : '';
+  return `${formatSeqNum(index, padWidth)}_${voicePart}${safeSentence}.mp3`;
 }
 
 async function startBatchGeneration() {
@@ -2078,12 +2304,15 @@ async function startBatchGeneration() {
   const validEntries = textareas
     .map(ta => ({ ta, card: ta.parentElement, text: ta.value.trim() }))
     .filter(item => item.text.length > 0);
-  const validCards = validEntries.map(item => item.text);
-  if (validCards.length === 0) return showStatus('⚠️ 没有需要生成的文案');
+  if (validEntries.length === 0) return showStatus('⚠️ 没有需要生成的文案');
 
   const voiceId = DOM.voiceSelect.value;
-  if (!voiceId || voiceId.includes('失败') || voiceId.includes('等待')) {
-    return showStatus('⚠️ 请先选择一个可用声音');
+  const multiVoiceMode = Boolean(appState.multiVoiceEnabled);
+  const voiceTargets = multiVoiceMode
+    ? getSelectedHelperMultiVoiceTargets()
+    : ((voiceId && !voiceId.includes('失败') && !voiceId.includes('等待')) ? [{ voiceId, voiceName: resolveHelperVoiceName(voiceId) }] : []);
+  if (voiceTargets.length === 0) {
+    return showStatus(multiVoiceMode ? '⚠️ 已开启多选声音模式，请至少勾选 1 个声音' : '⚠️ 请先选择一个可用声音');
   }
 
   let activeDirHandle = appState.linkedDirHandle || null;
@@ -2105,24 +2334,16 @@ async function startBatchGeneration() {
   const modelId = DOM.modelSelect.value || 'eleven_v4';
   const subFolder = getExportSubFolder();
   saveExportFolder();
-  const folderScan = await scanCurrentFolderSequence();
-  const seqStart = (appState.continueFolderSeq !== false && folderScan.maxIndex > 0) ? folderScan.nextIndex : 1;
-  const seqPadWidth = (appState.continueFolderSeq !== false && folderScan.padWidth) ? folderScan.padWidth : 3;
-  const autoDelete = DOM.autoDelete.checked;
-  const context = {
-    authMode: 'token',
-    accountName: auth.name,
-    modelId,
-    voiceId
-  };
+  const autoDelete = Boolean(DOM.autoDelete && DOM.autoDelete.checked);
+  const includeVoiceInName = Boolean(appState.includeVoiceInName || (DOM.includeVoiceInName && DOM.includeVoiceInName.checked));
+  const useVoiceSubfolder = voiceTargets.length > 1 && (DOM.autoVoiceSubfolder ? DOM.autoVoiceSubfolder.checked !== false : appState.autoVoiceSubfolder !== false);
 
-  const batchSheetRecords = validEntries.map((entry, idx) => {
-    const seqNum = seqStart + idx;
+  const uniqueBackupRows = validEntries.map((entry, idx) => {
     const est = estimateDuration(entry.text);
     return {
-      index: seqNum,
-      indexLabel: formatSeqNum(seqNum, seqPadWidth),
-      audioFilename: buildAudioFilename(entry.text, seqNum, seqPadWidth),
+      index: idx + 1,
+      indexLabel: formatSeqNum(idx + 1, 3),
+      audioFilename: buildAudioFilename(entry.text, idx + 1, 3, ''),
       splitNote: (entry.card && entry.card.splitNote) ? entry.card.splitNote : '原段',
       chars: entry.text.length,
       duration: est.formatted,
@@ -2131,94 +2352,165 @@ async function startBatchGeneration() {
       downloaded: false
     };
   });
-  appState.lastBatchSheetRows = batchSheetRecords;
-  try { if (typeof localStorage !== 'undefined') localStorage.setItem('elevenlabs_last_batch_rows', JSON.stringify(batchSheetRecords)); } catch (_) {}
+  appState.lastBatchSheetRows = uniqueBackupRows;
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem('elevenlabs_last_batch_rows', JSON.stringify(uniqueBackupRows)); } catch (_) {}
 
-  for (let i = 0; i < validCards.length; i++) {
-    if (!appState.isGenerating) {
-      break;
+  const failedCards = new Set();
+  const usedVoiceFolders = new Set();
+  let lastSavedSubFolder = subFolder;
+  let lastSavedDirHandle = activeDirHandle;
+
+  for (let vIdx = 0; vIdx < voiceTargets.length; vIdx++) {
+    if (!appState.isGenerating) break;
+    const target = voiceTargets[vIdx];
+    const isLastVoice = vIdx === voiceTargets.length - 1;
+    const voiceSafeDir = sanitizeHelperPathSegment(target.voiceName, target.voiceId || `voice_${vIdx + 1}`);
+    let uniqueVoiceDir = voiceSafeDir;
+    let dupIdx = 2;
+    while (usedVoiceFolders.has(uniqueVoiceDir.toLowerCase())) {
+      uniqueVoiceDir = `${voiceSafeDir}_${dupIdx++}`;
     }
+    usedVoiceFolders.add(uniqueVoiceDir.toLowerCase());
 
-    const originalText = validCards[i];
-    const seqNum = seqStart + i;
-    showStatus(`⏳ 正在生成: ${i + 1} / ${validCards.length}${seqNum !== i + 1 ? ` (序号 ${formatSeqNum(seqNum, seqPadWidth)})` : ''} ...`);
-
-    try {
-      const prepared = await prepareGenerationItem(originalText, i, context);
-      controller.signal.throwIfAborted();
-
-      const response = await requestTtsStreamWithFallback({
-        auth,
-        voiceId,
-        text: prepared.text,
-        modelId,
-        voiceSettings: prepared.voiceSettings,
-        signal: controller.signal
-      });
-
-      const blob = await response.blob();
-      controller.signal.throwIfAborted();
-      const baseAudioName = buildAudioFilename(originalText, seqNum, seqPadWidth);
-      let writtenName = baseAudioName;
-      if (activeDirHandle) {
-        writtenName = await writeBlobToHelperDirectory(activeDirHandle, baseAudioName, blob);
-      } else {
-        const filename = `ElevenLabs_Pro/${subFolder}/${baseAudioName}`;
-        await downloadAudio(blob, filename, subFolder, controller.signal);
+    const voiceSubFolder = useVoiceSubfolder ? `${subFolder}/${uniqueVoiceDir}` : subFolder;
+    let voiceDirHandle = activeDirHandle;
+    if (useVoiceSubfolder && activeDirHandle) {
+      try {
+        voiceDirHandle = await resolveHelperVoiceSubDirHandle(activeDirHandle, uniqueVoiceDir);
+      } catch (dirErr) {
+        alert(`无法创建声音子文件夹「${uniqueVoiceDir}」：${dirErr.message}`);
+        appState.isGenerating = false;
+        break;
       }
-      controller.signal.throwIfAborted();
-      if (batchSheetRecords[i]) {
-        batchSheetRecords[i].downloaded = true;
-        batchSheetRecords[i].status = '已完成';
-        batchSheetRecords[i].audioFilename = writtenName;
-      }
+    }
+    lastSavedSubFolder = voiceSubFolder;
+    lastSavedDirHandle = voiceDirHandle;
 
-      if (autoDelete) {
-        const correspondingTextarea = textareas.find(ta => ta.isConnected && ta.value.trim() === originalText);
-        if (correspondingTextarea) correspondingTextarea.parentElement.remove();
-        updateStats();
-      }
+    const folderScan = await scanCurrentFolderSequence(voiceSubFolder, voiceDirHandle);
+    const seqStart = (appState.continueFolderSeq !== false && folderScan.maxIndex > 0) ? folderScan.nextIndex : 1;
+    const seqPadWidth = (appState.continueFolderSeq !== false && folderScan.padWidth) ? folderScan.padWidth : 3;
+    const voiceNameForFile = includeVoiceInName ? target.voiceName : '';
+    const context = {
+      authMode: 'token',
+      accountName: auth.name,
+      modelId,
+      voiceId: target.voiceId
+    };
 
-      await fetchQuota(auth);
+    const batchSheetRecords = validEntries.map((entry, idx) => {
+      const seqNum = seqStart + idx;
+      const est = estimateDuration(entry.text);
+      return {
+        index: seqNum,
+        indexLabel: formatSeqNum(seqNum, seqPadWidth),
+        audioFilename: buildAudioFilename(entry.text, seqNum, seqPadWidth, voiceNameForFile),
+        splitNote: (entry.card && entry.card.splitNote) ? entry.card.splitNote : '原段',
+        chars: entry.text.length,
+        duration: est.formatted,
+        status: '待生成',
+        text: entry.text,
+        downloaded: false
+      };
+    });
 
-      if (i < validCards.length - 1 && appState.isGenerating && typeof setTimeout === 'function') {
-        showStatus(`✅ 已完成 ${i + 1} / ${validCards.length}，准备第 ${i + 2} 段...`);
-        const randomDelay = Math.floor(Math.random() * 2000) + 2500;
-        await new Promise((resolve) => {
-          const timer = setTimeout(resolve, randomDelay);
-          if (controller.signal && typeof controller.signal.addEventListener === 'function') {
-            controller.signal.addEventListener('abort', () => {
-              if (typeof clearTimeout === 'function') clearTimeout(timer);
-              resolve();
-            }, { once: true });
-          }
+    for (let i = 0; i < validEntries.length; i++) {
+      if (!appState.isGenerating) break;
+
+      const entry = validEntries[i];
+      const originalText = entry.text;
+      const seqNum = seqStart + i;
+      const voicePrefix = voiceTargets.length > 1 ? `[${target.voiceName} ${vIdx + 1}/${voiceTargets.length}] ` : '';
+      showStatus(`⏳ ${voicePrefix}正在生成: ${i + 1} / ${validEntries.length}${seqNum !== i + 1 ? ` (序号 ${formatSeqNum(seqNum, seqPadWidth)})` : ''} ...`);
+
+      try {
+        const prepared = await prepareGenerationItem(originalText, i, context);
+        controller.signal.throwIfAborted();
+
+        const response = await requestTtsStreamWithFallback({
+          auth,
+          voiceId: target.voiceId,
+          text: prepared.text,
+          modelId,
+          voiceSettings: prepared.voiceSettings,
+          signal: controller.signal
         });
-      }
-    } catch (err) {
-      if (batchSheetRecords[i]) batchSheetRecords[i].status = '失败';
-      if (!controller.signal.aborted) {
-        const errorMsg = `❌ 第 ${i + 1} 段生成失败：${err.message}`;
-        showStatus(errorMsg);
-        alert(`第 ${i + 1} 段生成失败：${err.message}`);
-      }
-      appState.isGenerating = false;
-      break;
-    }
-  }
 
-  if (batchSheetRecords.some(r => r.downloaded)) {
-    try { if (typeof localStorage !== 'undefined') localStorage.setItem('elevenlabs_last_batch_rows', JSON.stringify(batchSheetRecords)); } catch (_) {}
-    await saveBatchSheetCsv(batchSheetRecords, subFolder, activeDirHandle);
+        const blob = await response.blob();
+        controller.signal.throwIfAborted();
+        const baseAudioName = buildAudioFilename(originalText, seqNum, seqPadWidth, voiceNameForFile);
+        let writtenName = baseAudioName;
+        if (voiceDirHandle) {
+          writtenName = await writeBlobToHelperDirectory(voiceDirHandle, baseAudioName, blob);
+        } else {
+          const filename = `ElevenLabs_Pro/${voiceSubFolder}/${baseAudioName}`;
+          await downloadAudio(blob, filename, voiceSubFolder, controller.signal);
+        }
+        controller.signal.throwIfAborted();
+        if (batchSheetRecords[i]) {
+          batchSheetRecords[i].downloaded = true;
+          batchSheetRecords[i].status = '已完成';
+          batchSheetRecords[i].audioFilename = writtenName;
+        }
+
+        if (autoDelete && isLastVoice && !failedCards.has(entry.ta)) {
+          if (entry.ta && entry.ta.isConnected && entry.ta.parentElement) {
+            entry.ta.parentElement.remove();
+            updateStats();
+          }
+        }
+
+        await fetchQuota(auth);
+
+        const hasMoreItems = (i < validEntries.length - 1) || !isLastVoice;
+        if (hasMoreItems && appState.isGenerating && typeof setTimeout === 'function') {
+          showStatus(`✅ ${voicePrefix}已完成 ${i + 1} / ${validEntries.length}，准备下一条...`);
+          const randomDelay = Math.floor(Math.random() * 2000) + 2500;
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, randomDelay);
+            if (controller.signal && typeof controller.signal.addEventListener === 'function') {
+              controller.signal.addEventListener('abort', () => {
+                if (typeof clearTimeout === 'function') clearTimeout(timer);
+                resolve();
+              }, { once: true });
+            }
+          });
+        }
+      } catch (err) {
+        failedCards.add(entry.ta);
+        if (batchSheetRecords[i]) batchSheetRecords[i].status = '失败';
+        if (!controller.signal.aborted) {
+          const errorMsg = `❌ ${voicePrefix}第 ${i + 1} 段生成失败：${err.message}`;
+          showStatus(errorMsg);
+          alert(`${voicePrefix}第 ${i + 1} 段生成失败：${err.message}`);
+        }
+        appState.isGenerating = false;
+        break;
+      }
+    }
+
+    if (batchSheetRecords.some(r => r.downloaded)) {
+      await saveBatchSheetCsv(batchSheetRecords, voiceSubFolder, voiceDirHandle);
+    }
+    if (!appState.isGenerating) break;
   }
 
   refreshFolderSeqHint();
-  if (appState.isGenerating) showStatus(activeDirHandle
-    ? `🎉 批量任务完成！已直接写入文件夹「${activeDirHandle.name}」并更新 000_文案对照表.csv`
-    : '🎉 批量任务完成！音频与 000_文案对照表.csv 已保存在你的下载目录中。');
+  if (appState.isGenerating) {
+    if (voiceTargets.length > 1) {
+      showStatus(activeDirHandle
+        ? `🎉 多声音任务完成！已在「${activeDirHandle.name}」为 ${voiceTargets.length} 个声音生成子文件夹与对照表`
+        : `🎉 多声音任务完成！已生成 ${voiceTargets.length} 个声音版本并保存各自对照表`);
+    } else {
+      showStatus(lastSavedDirHandle
+        ? `🎉 批量任务完成！已直接写入文件夹「${lastSavedDirHandle.name}」并更新 000_文案对照表.csv`
+        : '🎉 批量任务完成！音频与 000_文案对照表.csv 已保存在你的下载目录中。');
+    }
+  }
   appState.isGenerating = false;
   appState.generationController = null;
   DOM.generateBtn.classList.remove('hidden');
   DOM.stopBtn.classList.add('hidden');
+  updateStats();
 }
 
 function showStatus(msg) {
@@ -3110,9 +3402,9 @@ function initVoiceCleanup() {
 // 🎛️ ElevenLabs 音频效果 (Audio Effects) 与 🔄 GitHub 自动检查更新
 // ==========================================
 const HELPER_GITHUB_REPO = 'golsaysea/ElevenLabs-Voice-Helper';
-const HELPER_EXT_VERSION = '3.5.4';
+const HELPER_EXT_VERSION = '3.6.0';
 const HELPER_MANIFEST_PATH = 'packages/elevenlabs-token-helper/manifest.json';
-const HELPER_DEFAULT_ZIP = 'elevenlabs-token-helper-v3.5.4.zip';
+const HELPER_DEFAULT_ZIP = 'elevenlabs-token-helper-v3.6.0.zip';
 
 function buildAudioEffectsPayload() {
   const envId = DOM.audioEffectEnv && DOM.audioEffectEnv.value ? String(DOM.audioEffectEnv.value).trim() : '';

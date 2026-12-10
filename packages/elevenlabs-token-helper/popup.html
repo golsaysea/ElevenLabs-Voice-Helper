@@ -78,6 +78,34 @@
           <select id="voiceSelect"><option>等待 Token...</option></select>
           <button id="refreshVoices" class="icon-btn-small" title="强制刷新额度与声音">🔄</button>
         </div>
+        <div class="multi-voice-box">
+          <div class="multi-voice-toolbar">
+            <label class="multi-voice-check" title="勾选后可一次选择多个声音，分别生成不同声音版本的音频">
+              <input type="checkbox" id="multiVoiceToggle">
+              <span>🎭 多选声音批量生成</span>
+            </label>
+            <span id="multiVoiceSummary" class="multi-voice-summary">单声模式</span>
+          </div>
+          <label class="multi-voice-option" title="生成音频文件名自动带上声音名称（例如 001_Rachel_文案.mp3）">
+            <input type="checkbox" id="includeVoiceInName">
+            <span>🏷️ 文件名带上声音名称</span>
+          </label>
+          <div id="multiVoicePanel" class="multi-voice-panel hidden">
+            <label class="multi-voice-option" title="开启后每个声音会在保存目录下自动创建以声音命名的子文件夹">
+              <input type="checkbox" id="autoVoiceSubfolder" checked>
+              <span>📁 每个声音自动新建文件夹</span>
+            </label>
+            <input type="text" id="multiVoiceSearch" placeholder="🔍 搜索声音名称 / ID...">
+            <div class="multi-voice-actions">
+              <button type="button" id="multiVoiceSelectAllBtn" class="btn-tiny">全选</button>
+              <button type="button" id="multiVoiceClearBtn" class="btn-tiny">清空</button>
+              <button type="button" id="multiVoiceSyncCurBtn" class="btn-tiny">+ 加入当前</button>
+            </div>
+            <div id="multiVoiceList" class="multi-voice-list">
+              <div class="empty-tip">请先加载声音列表</div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="control-group">

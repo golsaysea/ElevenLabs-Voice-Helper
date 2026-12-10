@@ -32,6 +32,16 @@ document.addEventListener('DOMContentLoaded', () => {
     customVoiceId: getEl('customVoiceId'),
     checkVoiceIdBtn: getEl('checkVoiceIdBtn'),
     refresh: getEl('refreshVoices'),
+    multiVoiceToggle: getEl('multiVoiceToggle'),
+    multiVoicePanel: getEl('multiVoicePanel'),
+    multiVoiceSearch: getEl('multiVoiceSearch'),
+    multiVoiceList: getEl('multiVoiceList'),
+    multiVoiceSummary: getEl('multiVoiceSummary'),
+    multiVoiceSelectAllBtn: getEl('multiVoiceSelectAllBtn'),
+    multiVoiceClearBtn: getEl('multiVoiceClearBtn'),
+    multiVoiceSyncCurBtn: getEl('multiVoiceSyncCurBtn'),
+    autoVoiceSubfolder: getEl('autoVoiceSubfolder'),
+    includeVoiceInName: getEl('includeVoiceInName'),
     model: getEl('modelSelect'),
     format: getEl('formatSelect'), 
 
@@ -171,6 +181,10 @@ document.addEventListener('DOMContentLoaded', () => {
     linkedDirHandle: null,
     folderScanCache: null,
     voiceList: [],
+    multiVoiceEnabled: false,
+    multiVoiceIds: [],
+    autoVoiceSubfolder: true,
+    includeVoiceInName: false,
     hiddenVoiceIds: [],
     dedupeVoiceSelect: true,
     selectedVoiceCleanupIds: new Set(),
@@ -540,6 +554,14 @@ document.addEventListener('DOMContentLoaded', () => {
       state.baseFolder = res.base_folder_name || 'ElevenLabs_Pro';
       state.continueFolderSeq = res.continue_folder_seq !== false;
       if (ui.continueFolderSeq) ui.continueFolderSeq.checked = state.continueFolderSeq;
+      state.multiVoiceEnabled = Boolean(res.multi_voice_enabled);
+      state.multiVoiceIds = Array.isArray(res.multi_voice_ids) ? res.multi_voice_ids.filter(v => typeof v === 'string' && v.trim()) : [];
+      state.autoVoiceSubfolder = res.auto_voice_subfolder !== false;
+      state.includeVoiceInName = Boolean(res.include_voice_in_name);
+      if (ui.multiVoiceToggle) ui.multiVoiceToggle.checked = state.multiVoiceEnabled;
+      if (ui.autoVoiceSubfolder) ui.autoVoiceSubfolder.checked = state.autoVoiceSubfolder;
+      if (ui.includeVoiceInName) ui.includeVoiceInName.checked = state.includeVoiceInName;
+      if (ui.multiVoicePanel) ui.multiVoicePanel.classList.toggle('hidden', !state.multiVoiceEnabled);
 
       if (ui.quickFolder) ui.quickFolder.value = state.folder;
       if (ui.baseFolderInput) ui.baseFolderInput.value = state.baseFolder;
@@ -625,11 +647,34 @@ document.addEventListener('DOMContentLoaded', () => {
     const isZeroPadded = match[1].length >= 2 && match[1].startsWith('0');
     return { index, padWidth: isZeroPadded ? match[1].length : 0, basename: base };
   }
+  function sanitizeVoicePathSegment(name, fallback = 'voice') {
+    const clean = String(name || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .replace(/^\.+|[. ]+$/g, '')
+      .trim()
+      .slice(0, 36)
+      .replace(/^\.+|[. ]+$/g, '');
+    return (!clean || clean === '.' || clean === '..') ? fallback : clean;
+  }
+  function buildStandardAudioFilename(text, seqLabel, voiceName = '', fileExt = 'mp3') {
+    const cleanBodyForName = String(text || '').replace(/^(?:\s*\[[^\]]{1,300}\]\s*)+/, '').replace(/\[[^\]]{1,80}\]/g, ' ').trim() || String(text || '');
+    const safeText = cleanBodyForName.substring(0, 15).replace(/[\n\r]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim() || `audio_${seqLabel}`;
+    const voicePart = voiceName ? `${sanitizeVoicePathSegment(voiceName, '')}_` : '';
+    return `${seqLabel}_${voicePart}${safeText}.${fileExt || 'mp3'}`;
+  }
   function normalizeRelFolder(baseFolder, subFolder = '') {
     const safeSeg = v => String(v || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+|[. ]+$/g, '').trim();
-    const base = safeSeg(baseFolder) || 'ElevenLabs_Pro';
-    const sub = safeSeg(subFolder);
+    const cleanParts = val => String(val || '').split(/[\\/]+/).map(safeSeg).filter(p => p && p !== '.' && p !== '..');
+    const base = cleanParts(baseFolder).join('/') || 'ElevenLabs_Pro';
+    const sub = cleanParts(subFolder).join('/');
     return sub ? `${base}/${sub}` : base;
+  }
+  async function resolveVoiceSubDirHandle(rootHandle, voiceName) {
+    if (!rootHandle) return null;
+    if (typeof rootHandle.getDirectoryHandle !== 'function') return rootHandle;
+    const dirName = sanitizeVoicePathSegment(voiceName, 'voice');
+    return await rootHandle.getDirectoryHandle(dirName, { create: true });
   }
   function scanFolderSequences(items, targetRelDir = '', defaultPadWidth = 0) {
     const targetLower = String(targetRelDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
@@ -706,14 +751,16 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!silent) setStatus('已取消绑定本地文件夹，改回保存到浏览器下载目录');
     await refreshFolderSeqHint();
   }
-  async function scanCurrentFolderSequence() {
-    const relDir = normalizeRelFolder(state.baseFolder, state.folder);
-    if (state.linkedDirHandle) {
-      const ok = await ensureDirPermission(state.linkedDirHandle, 'read', false);
-      if (!ok) return { source: 'local_locked', dirName: state.linkedDirHandle.name, maxIndex: 0, padWidth: 0, nextIndex: 1 };
+  async function scanCurrentFolderSequence(overrideSubFolder = null, overrideDirHandle = null) {
+    const effectiveSub = overrideSubFolder !== null ? overrideSubFolder : state.folder;
+    const effectiveHandle = overrideDirHandle !== null ? overrideDirHandle : state.linkedDirHandle;
+    const relDir = normalizeRelFolder(state.baseFolder, effectiveSub);
+    if (effectiveHandle) {
+      const ok = await ensureDirPermission(effectiveHandle, 'read', false);
+      if (!ok) return { source: 'local_locked', dirName: effectiveHandle.name, maxIndex: 0, padWidth: 0, nextIndex: 1 };
       const names = [];
-      for await (const entry of state.linkedDirHandle.values()) if (entry && entry.kind === 'file' && entry.name) names.push(entry.name);
-      return { source: 'local', dirName: state.linkedDirHandle.name, ...scanFolderSequences(names, '', 0) };
+      for await (const entry of effectiveHandle.values()) if (entry && entry.kind === 'file' && entry.name) names.push(entry.name);
+      return { source: 'local', dirName: effectiveHandle.name, ...scanFolderSequences(names, '', 0) };
     }
     const items = await new Promise(resolve => {
       if (!chrome?.downloads?.search) return resolve([]);
@@ -970,26 +1017,31 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!ui.container) return showError('UI 错误：找不到列表容器，请刷新插件。');
 
       const cards = Array.from(ui.container.querySelectorAll('.card'));
-      const texts = cards.map(c => c.querySelector('textarea').value.trim()).filter(t => t);
-      if (texts.length === 0) return showError('文案列表为空！请先添加文案。');
+      const validEntries = cards.map((card, rawIdx) => ({
+        card,
+        cardPos: rawIdx,
+        text: (card.querySelector('textarea') ? card.querySelector('textarea').value : '').trim()
+      })).filter(entry => entry.text.length > 0);
+      if (validEntries.length === 0) return showError('文案列表为空！请先添加文案。');
       let activeDirHandle = state.linkedDirHandle || null;
       if (activeDirHandle) {
         const granted = await ensureDirPermission(activeDirHandle, 'readwrite', true);
         if (!granted) return showError(`未获得本地文件夹「${activeDirHandle.name}」的读写权限，请重新点击授权或取消绑定。`);
       }
 
+      const selectedVoiceId = (ui.customVoiceId ? ui.customVoiceId.value.trim() : '') || (ui.voice ? ui.voice.value : '');
+      const multiVoiceMode = Boolean(state.multiVoiceEnabled);
+      const voiceTargets = multiVoiceMode
+        ? getSelectedMultiVoiceTargets()
+        : (selectedVoiceId ? [{ voiceId: selectedVoiceId, voiceName: resolveVoiceNameById(selectedVoiceId) }] : []);
+      if (!voiceTargets.length) {
+        return showError(multiVoiceMode ? '已开启多选声音模式，请至少勾选 1 个声音！' : '请先选择一个可用声音！');
+      }
+
       // 锁定按钮
       ui.genBtn.disabled = true;
 
-      const folderScan = await scanCurrentFolderSequence();
-      const seqStart = state.continueFolderSeq && folderScan.maxIndex > 0 ? folderScan.nextIndex : 1;
-      const seqPadWidth = state.continueFolderSeq && folderScan.padWidth ? folderScan.padWidth : 0;
-
-      // 🌟 修复：获取格式，并显示在状态栏
-      const selectedVoiceId = ui.customVoiceId.value.trim() || ui.voice.value;
       const rawFormat = ui.format ? ui.format.value : 'mp3_44100_128';
-
-      // 格式处理逻辑
       let apiFormat = rawFormat;
       let fileExt = 'mp3';
       if (rawFormat === 'mp3_as_mp4') {
@@ -999,85 +1051,43 @@ document.addEventListener('DOMContentLoaded', () => {
         fileExt = 'wav';
       }
 
-      // 显示正在使用的格式
-      const allBatchTexts = cards.map(c => c.querySelector('textarea') ? c.querySelector('textarea').value.trim() : '').join('\n');
+      const allBatchTexts = validEntries.map(e => e.text).join('\n');
       if (textHasBracketAudioTag(allBatchTexts) && TAG_UNSUPPORTED_V2_MODELS.has(ui.model.value)) {
         ensureTagCompatibleModel(allBatchTexts);
       }
-      ui.genBtn.textContent = `生成中 (${fileExt.toUpperCase()})...`;
-      setStatus(`🚀 开始批量生成 (模型: ${ui.model.value} · 格式: ${fileExt.toUpperCase()}${seqStart > 1 ? ` · 从 ${formatSeqNum(seqStart, seqPadWidth)} 续排` : ''})`);
+      const includeVoiceInName = Boolean(state.includeVoiceInName || (ui.includeVoiceInName && ui.includeVoiceInName.checked));
+      const useVoiceSubfolder = voiceTargets.length > 1 && Boolean(ui.autoVoiceSubfolder ? ui.autoVoiceSubfolder.checked : state.autoVoiceSubfolder);
+      const uniqueBackupRows = validEntries.map((entry, idx) => {
+        const seqLabel = formatSeqNum(idx + 1, 0);
+        const est = estimateDuration(entry.text, 1);
+        return {
+          cardPos: entry.cardPos,
+          index: idx + 1,
+          indexLabel: seqLabel,
+          audioFilename: buildStandardAudioFilename(entry.text, seqLabel, '', fileExt),
+          splitNote: (entry.card.dataset && entry.card.dataset.splitNote) || '原段',
+          chars: entry.text.length,
+          duration: est.formatted,
+          status: '待生成',
+          text: entry.text
+        };
+      });
+      state.lastBatchSheetRows = uniqueBackupRows;
+      try { if (typeof localStorage !== 'undefined') localStorage.setItem('elevenlabs_last_batch_rows', JSON.stringify(uniqueBackupRows)); } catch (_) {}
 
-      const cfg = {
+      const exhaustedBatchKeys = new Set();
+      const failedCardSet = new Set();
+      const baseCfg = {
         key: state.currentKey,
-        voice: selectedVoiceId,
         model: ui.model.value,
-        apiFormat: apiFormat,
-        fileExt: fileExt,
+        apiFormat,
+        fileExt,
         stab: ui.model.value === 'eleven_v3' && ui.v3Stab ? parseFloat(ui.v3Stab.value) : parseFloat(ui.stab.value),
         sim: parseFloat(ui.sim.value),
         style: parseFloat(ui.style.value),
         boost: ui.boost.checked,
         folder: state.folder,
-        baseFolder: state.baseFolder,
-        padWidth: seqPadWidth,
-        dirHandle: activeDirHandle
-      };
-
-      let seqOffset = 0;
-      const batchSheetRecords = cards.map((card) => {
-        const text = card.querySelector('textarea').value.trim();
-        if (!text) return null;
-        const seqNum = seqStart + seqOffset++;
-        const seqLabel = formatSeqNum(seqNum, seqPadWidth);
-        const cleanBodyForName = text.replace(/^(?:\s*\[[^\]]{1,300}\]\s*)+/, '').replace(/\[[^\]]{1,80}\]/g, ' ').trim() || text;
-        const safeText = cleanBodyForName.substring(0, 15).replace(/[\n\r]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim() || `audio_${seqLabel}`;
-        const est = estimateDuration(text, 1);
-        return {
-          card,
-          cardPos: cards.indexOf(card),
-          index: seqNum,
-          indexLabel: seqLabel,
-          audioFilename: `${seqLabel}_${safeText}.${fileExt}`,
-          splitNote: card.dataset.splitNote || '原段',
-          chars: text.length,
-          duration: est.formatted,
-          status: '待生成',
-          text,
-          downloaded: false
-        };
-      }).filter(Boolean);
-      state.lastBatchSheetRows = batchSheetRecords;
-      try { if (typeof localStorage !== 'undefined') localStorage.setItem('elevenlabs_last_batch_rows', JSON.stringify(batchSheetRecords)); } catch (_) {}
-
-      // 循环处理每个卡片（支持额度不足或私有音色不匹配时自动秒切下一个有积分的 API Key，绝不死循环重试无积分账号）
-      const exhaustedBatchKeys = new Set();
-      const targetVoiceObj = (Array.isArray(state.voiceList) ? state.voiceList : []).find(v => v && v.voice_id === cfg.voice);
-      const targetVoiceNameKey = normalizeVoiceNameKey((targetVoiceObj && targetVoiceObj.name) || state.lastSelectedVoiceName || '');
-      const isTargetPremade = Boolean(targetVoiceObj && targetVoiceObj.category === 'premade');
-
-      const resolveVoiceForKey = async (apiKey, currentVoiceId) => {
-        if (isTargetPremade) return currentVoiceId;
-        state.voiceCacheByKey = state.voiceCacheByKey || {};
-        let voices = state.voiceCacheByKey[apiKey];
-        if (!Array.isArray(voices)) {
-          try {
-            const vRes = await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': apiKey } });
-            if (vRes.ok) {
-              const vData = await vRes.json();
-              voices = Array.isArray(vData.voices) ? vData.voices : [];
-              state.voiceCacheByKey[apiKey] = voices;
-            }
-          } catch (_) {}
-        }
-        if (!Array.isArray(voices) || !voices.length) return currentVoiceId;
-        if (voices.some(v => v && v.voice_id === currentVoiceId)) return currentVoiceId;
-        if (targetVoiceNameKey) {
-          const sameName = voices.find(v => v && v.voice_id && normalizeVoiceNameKey(v.name) === targetVoiceNameKey);
-          if (sameName) return sameName.voice_id;
-        }
-        const firstCustom = voices.find(v => v && v.voice_id && v.category !== 'premade');
-        if (firstCustom) return firstCustom.voice_id;
-        return (voices[0] && voices[0].voice_id) || currentVoiceId;
+        baseFolder: state.baseFolder
       };
 
       const findNextUsableKey = (minChars) => {
@@ -1101,108 +1111,206 @@ document.addEventListener('DOMContentLoaded', () => {
         return candidates[0] || null;
       };
 
-      for (let i = 0; i < cards.length; i++) {
-        const card = cards[i];
-        const text = card.querySelector('textarea').value.trim();
-        if (!text) continue;
-        const rec = batchSheetRecords.find(r => r.card === card);
-        const targetIndex = rec ? rec.index : (i + 1);
+      const usedVoiceFolders = new Set();
+      for (let vIdx = 0; vIdx < voiceTargets.length; vIdx++) {
+        const target = voiceTargets[vIdx];
+        const isLastVoice = vIdx === voiceTargets.length - 1;
+        const voiceSafeDir = sanitizeVoicePathSegment(target.voiceName, target.voiceId || `voice_${vIdx + 1}`);
+        let uniqueVoiceDir = voiceSafeDir;
+        let dupIdx = 2;
+        while (usedVoiceFolders.has(uniqueVoiceDir.toLowerCase())) {
+          uniqueVoiceDir = `${voiceSafeDir}_${dupIdx++}`;
+        }
+        usedVoiceFolders.add(uniqueVoiceDir.toLowerCase());
 
-        // 如果当前账号已知剩余额度不足以生成本段，立即提前切换到下一个有额度的账号
-        if (Number.isFinite(state.currentQuota) && state.currentQuota > 0 && state.currentQuota < text.length) {
-          exhaustedBatchKeys.add(cfg.key);
-          const nextItem = findNextUsableKey(text.length);
-          if (nextItem) {
-            cfg.key = nextItem.key;
-            state.currentKey = nextItem.key;
-            cfg.voice = await resolveVoiceForKey(cfg.key, cfg.voice);
-            const qInfo = state.quotaListCache && state.quotaListCache[cfg.key];
-            state.currentQuota = (qInfo && Number.isFinite(qInfo.left)) ? qInfo.left : 0;
-            updateAccountStatus();
+        const voiceSubFolder = useVoiceSubfolder
+          ? (state.folder ? `${state.folder}/${uniqueVoiceDir}` : uniqueVoiceDir)
+          : state.folder;
+        let voiceDirHandle = activeDirHandle;
+        if (useVoiceSubfolder && activeDirHandle) {
+          try {
+            voiceDirHandle = await resolveVoiceSubDirHandle(activeDirHandle, uniqueVoiceDir);
+          } catch (dirErr) {
+            showError(`无法创建声音子文件夹「${uniqueVoiceDir}」：${dirErr.message}`);
+            ui.genBtn.disabled = false;
+            updateStats();
+            return;
           }
         }
 
-        let segmentSuccess = false;
-        let lastError = null;
+        const folderScan = await scanCurrentFolderSequence(voiceSubFolder, voiceDirHandle);
+        const seqStart = state.continueFolderSeq && folderScan.maxIndex > 0 ? folderScan.nextIndex : 1;
+        const seqPadWidth = state.continueFolderSeq && folderScan.padWidth ? folderScan.padWidth : 0;
 
-        while (!segmentSuccess) {
-          const activeItem = (Array.isArray(state.keys) ? state.keys.find(k => k.key === cfg.key) : null);
-          const aliasLabel = activeItem ? activeItem.alias : '当前账号';
-          setStatus(`生成 ${i + 1}/${cards.length} (${aliasLabel})...`);
-          try {
-            cfg.voice = await resolveVoiceForKey(cfg.key, cfg.voice);
-            const savedFilename = await generate(text, cfg, targetIndex);
-            segmentSuccess = true;
-            if (rec) {
-              rec.downloaded = true;
-              rec.status = '已完成';
-              if (savedFilename) rec.audioFilename = savedFilename;
-            }
-            if (state.currentQuota >= text.length) {
-              state.currentQuota -= text.length;
-              if (state.quotaListCache && state.quotaListCache[cfg.key]) {
-                state.quotaListCache[cfg.key].left = state.currentQuota;
+        ui.genBtn.textContent = voiceTargets.length > 1
+          ? `生成中 (${vIdx + 1}/${voiceTargets.length} 声)`
+          : `生成中 (${fileExt.toUpperCase()})...`;
+        setStatus(`🚀 ${voiceTargets.length > 1 ? `[声音 ${vIdx + 1}/${voiceTargets.length}: ${target.voiceName}] ` : ''}开始生成 (模型: ${ui.model.value} · 格式: ${fileExt.toUpperCase()}${seqStart > 1 ? ` · 从 ${formatSeqNum(seqStart, seqPadWidth)} 续排` : ''})`);
+
+        const cfg = {
+          ...baseCfg,
+          key: state.currentKey,
+          voice: target.voiceId,
+          voiceName: includeVoiceInName ? target.voiceName : '',
+          folder: voiceSubFolder,
+          padWidth: seqPadWidth,
+          dirHandle: voiceDirHandle
+        };
+
+        const batchSheetRecords = validEntries.map((entry, idx) => {
+          const seqNum = seqStart + idx;
+          const seqLabel = formatSeqNum(seqNum, seqPadWidth);
+          const est = estimateDuration(entry.text, 1);
+          return {
+            card: entry.card,
+            cardPos: entry.cardPos,
+            index: seqNum,
+            indexLabel: seqLabel,
+            audioFilename: buildStandardAudioFilename(entry.text, seqLabel, cfg.voiceName, fileExt),
+            splitNote: (entry.card.dataset && entry.card.dataset.splitNote) || '原段',
+            chars: entry.text.length,
+            duration: est.formatted,
+            status: '待生成',
+            text: entry.text,
+            downloaded: false
+          };
+        });
+
+        const targetVoiceObj = (Array.isArray(state.voiceList) ? state.voiceList : []).find(v => v && v.voice_id === target.voiceId);
+        const targetVoiceNameKey = normalizeVoiceNameKey((targetVoiceObj && targetVoiceObj.name) || target.voiceName || '');
+        const isTargetPremade = Boolean(targetVoiceObj && targetVoiceObj.category === 'premade');
+
+        const resolveVoiceForKey = async (apiKey, currentVoiceId) => {
+          if (isTargetPremade) return currentVoiceId;
+          state.voiceCacheByKey = state.voiceCacheByKey || {};
+          let voices = state.voiceCacheByKey[apiKey];
+          if (!Array.isArray(voices)) {
+            try {
+              const vRes = await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': apiKey } });
+              if (vRes.ok) {
+                const vData = await vRes.json();
+                voices = Array.isArray(vData.voices) ? vData.voices : [];
+                state.voiceCacheByKey[apiKey] = voices;
               }
-              updateStatsUI(state.currentQuota);
-            }
-            if (ui.autoDelete.checked) {
-              card.remove();
-              refreshIndexes();
-              saveCards();
-              updateStats();
-            }
-            await new Promise(r => setTimeout(r, 600));
-          } catch (e) {
-            lastError = e;
-            const errText = String(e && e.message || '');
-            const failedAlias = `${aliasLabel} · ••••${String(cfg.key || '').slice(-4)}`;
-            const shouldFailover = /额度不足|quota_exceeded|credit_limit|insufficient_credits|character_limit|401|402|429|500|502|503|504|权限不足|无效|连接|超时|网络|failed to fetch|network|timeout|abort/i.test(errText);
+            } catch (_) {}
+          }
+          if (!Array.isArray(voices) || !voices.length) return currentVoiceId;
+          if (voices.some(v => v && v.voice_id === currentVoiceId)) return currentVoiceId;
+          if (targetVoiceNameKey) {
+            const sameName = voices.find(v => v && v.voice_id && normalizeVoiceNameKey(v.name) === targetVoiceNameKey);
+            if (sameName) return sameName.voice_id;
+          }
+          const firstCustom = voices.find(v => v && v.voice_id && v.category !== 'premade');
+          if (firstCustom) return firstCustom.voice_id;
+          return (voices[0] && voices[0].voice_id) || currentVoiceId;
+        };
+
+        for (let i = 0; i < validEntries.length; i++) {
+          const entry = validEntries[i];
+          const card = entry.card;
+          const text = entry.text;
+          const rec = batchSheetRecords[i];
+          const targetIndex = rec ? rec.index : (i + 1);
+
+          if (Number.isFinite(state.currentQuota) && state.currentQuota > 0 && state.currentQuota < text.length) {
             exhaustedBatchKeys.add(cfg.key);
-            if (state.quotaListCache && state.quotaListCache[cfg.key] && /额度不足|quota_exceeded|credit_limit|insufficient_credits|character_limit/i.test(errText)) {
-              const remMatch = errText.match(/have\s+(\d+)\s+(?:credits?|characters?)\s+remaining/i);
-              state.quotaListCache[cfg.key].left = remMatch ? Number(remMatch[1]) : 0;
-            }
-            const nextItem = shouldFailover ? findNextUsableKey(text.length) : null;
+            const nextItem = findNextUsableKey(text.length);
             if (nextItem) {
               cfg.key = nextItem.key;
               state.currentKey = nextItem.key;
-              chrome.storage.local.set({ xi_key: cfg.key });
-              cfg.voice = await resolveVoiceForKey(cfg.key, cfg.voice);
+              cfg.voice = await resolveVoiceForKey(cfg.key, target.voiceId);
               const qInfo = state.quotaListCache && state.quotaListCache[cfg.key];
               state.currentQuota = (qInfo && Number.isFinite(qInfo.left)) ? qInfo.left : 0;
               updateAccountStatus();
-              setStatus(`⚡ 账号 [${failedAlias}] 异常（${errText.slice(0, 40)}），已跳过并切换至 [${nextItem.alias}] 继续生成第 ${i + 1} 段...`);
-              continue;
             }
-            lastError._failedAccountLabel = failedAlias;
-            break;
+          }
+
+          let segmentSuccess = false;
+          let lastError = null;
+
+          while (!segmentSuccess) {
+            const activeItem = (Array.isArray(state.keys) ? state.keys.find(k => k.key === cfg.key) : null);
+            const aliasLabel = activeItem ? activeItem.alias : '当前账号';
+            setStatus(`生成 ${voiceTargets.length > 1 ? `[${target.voiceName} ${vIdx + 1}/${voiceTargets.length}] ` : ''}${i + 1}/${validEntries.length} (${aliasLabel})...`);
+            try {
+              cfg.voice = await resolveVoiceForKey(cfg.key, target.voiceId);
+              const savedFilename = await generate(text, cfg, targetIndex);
+              segmentSuccess = true;
+              if (rec) {
+                rec.downloaded = true;
+                rec.status = '已完成';
+                if (savedFilename) rec.audioFilename = savedFilename;
+              }
+              if (state.currentQuota >= text.length) {
+                state.currentQuota -= text.length;
+                if (state.quotaListCache && state.quotaListCache[cfg.key]) {
+                  state.quotaListCache[cfg.key].left = state.currentQuota;
+                }
+                updateStatsUI(state.currentQuota);
+              }
+              if (ui.autoDelete && ui.autoDelete.checked && isLastVoice && !failedCardSet.has(card)) {
+                card.remove();
+                refreshIndexes();
+                saveCards();
+                updateStats();
+              }
+              await new Promise(r => setTimeout(r, 600));
+            } catch (e) {
+              lastError = e;
+              const errText = String(e && e.message || '');
+              const failedAlias = `${aliasLabel} · ••••${String(cfg.key || '').slice(-4)}`;
+              const shouldFailover = /额度不足|quota_exceeded|credit_limit|insufficient_credits|character_limit|401|402|429|500|502|503|504|权限不足|无效|连接|超时|网络|failed to fetch|network|timeout|abort/i.test(errText);
+              exhaustedBatchKeys.add(cfg.key);
+              if (state.quotaListCache && state.quotaListCache[cfg.key] && /额度不足|quota_exceeded|credit_limit|insufficient_credits|character_limit/i.test(errText)) {
+                const remMatch = errText.match(/have\s+(\d+)\s+(?:credits?|characters?)\s+remaining/i);
+                state.quotaListCache[cfg.key].left = remMatch ? Number(remMatch[1]) : 0;
+              }
+              const nextItem = shouldFailover ? findNextUsableKey(text.length) : null;
+              if (nextItem) {
+                cfg.key = nextItem.key;
+                state.currentKey = nextItem.key;
+                chrome.storage.local.set({ xi_key: cfg.key });
+                cfg.voice = await resolveVoiceForKey(cfg.key, target.voiceId);
+                const qInfo = state.quotaListCache && state.quotaListCache[cfg.key];
+                state.currentQuota = (qInfo && Number.isFinite(qInfo.left)) ? qInfo.left : 0;
+                updateAccountStatus();
+                setStatus(`⚡ 账号 [${failedAlias}] 异常（${errText.slice(0, 40)}），已跳过并切换至 [${nextItem.alias}] 继续生成第 ${i + 1} 段...`);
+                continue;
+              }
+              lastError._failedAccountLabel = failedAlias;
+              break;
+            }
+          }
+
+          if (!segmentSuccess) {
+            failedCardSet.add(card);
+            if (rec) rec.status = '失败';
+            if (batchSheetRecords.some(r => r.downloaded)) {
+              await saveBatchSheetCsv(batchSheetRecords, cfg);
+            }
+            const failedAcct = (lastError && lastError._failedAccountLabel) || '当前账号';
+            setStatus(`❌ 第 ${i + 1} 段生成失败（出错账号：${failedAcct}）`, 'error');
+            showError(`❌ 生成${voiceTargets.length > 1 ? `声音「${target.voiceName}」` : ''}第 ${i + 1} 段时失败（出错账号：${failedAcct}）：\n${lastError ? lastError.message : '未知错误'}\n\n已尝试跳过故障账号，可在设置中搜索账号名称检查或删除。`);
+            ui.genBtn.disabled = false;
+            updateStats();
+            refreshFolderSeqHint();
+            return;
           }
         }
 
-        if (!segmentSuccess) {
-          if (rec) rec.status = '失败';
-          if (batchSheetRecords.some(r => r.downloaded)) {
-            await saveBatchSheetCsv(batchSheetRecords, cfg);
-          }
-          const failedAcct = (lastError && lastError._failedAccountLabel) || '当前账号';
-          setStatus(`❌ 第 ${i + 1} 段生成失败（出错账号：${failedAcct}）`, 'error');
-          showError(`❌ 生成第 ${i + 1} 段时失败（出错账号：${failedAcct}）：\n${lastError ? lastError.message : '未知错误'}\n\n已尝试跳过故障账号，可在设置中搜索账号名称检查或删除。`);
-          ui.genBtn.disabled = false;
-          ui.genBtn.textContent = '🚀 批量生成';
-          refreshFolderSeqHint();
-          return;
+        if (batchSheetRecords.some(r => r.downloaded)) {
+          await saveBatchSheetCsv(batchSheetRecords, cfg);
         }
       }
 
-      if (batchSheetRecords.some(r => r.downloaded)) {
-        try { if (typeof localStorage !== 'undefined') localStorage.setItem('elevenlabs_last_batch_rows', JSON.stringify(batchSheetRecords)); } catch (_) {}
-        await saveBatchSheetCsv(batchSheetRecords, cfg);
-      }
       refreshFolderSeqHint();
-      setStatus('✅ 全部完成（已自动保存 000_文案对照表.csv）');
-      fetchQuota(cfg.key); // 刷新最新额度
+      setStatus(voiceTargets.length > 1
+        ? `🎉 全部完成！已生成 ${voiceTargets.length} 个声音版本并保存各自的 000_文案对照表.csv`
+        : '✅ 全部完成（已自动保存 000_文案对照表.csv）');
+      fetchQuota(state.currentKey);
       ui.genBtn.disabled = false;
-      ui.genBtn.textContent = '🚀 批量生成';
+      updateStats();
+      if (!ui.genBtn.textContent) ui.genBtn.textContent = '🚀 批量生成';
     });
   }
 
@@ -1274,11 +1382,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const blob = await resp.blob();
-    // 构建文件名（忽略开头情绪/风格标签）
-    const cleanBodyForName = text.replace(/^(?:\s*\[[^\]]{1,300}\]\s*)+/, '').replace(/\[[^\]]{1,80}\]/g, ' ').trim() || text;
+    // 构建文件名（忽略开头情绪/风格标签；可选带上声音名称）
     const seqLabel = formatSeqNum(index, cfg.padWidth || 0);
-    const safeText = cleanBodyForName.substring(0, 15).replace(/[\n\r]/g, '').replace(/[\\/:*?"<>|]/g, "_").trim() || `audio_${seqLabel}`;
-    const filename = `${seqLabel}_${safeText}.${cfg.fileExt}`;
+    const filename = buildStandardAudioFilename(text, seqLabel, cfg.voiceName || '', cfg.fileExt);
 
     if (cfg.dirHandle) {
       return await writeBlobToDirectory(cfg.dirHandle, filename, blob);
@@ -1410,6 +1516,165 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     const curVoiceObj = visibleVoices.find(v => v.voice_id === ui.voice.value);
     if (curVoiceObj && curVoiceObj.name) state.lastSelectedVoiceName = curVoiceObj.name;
+    renderMultiVoiceControls();
+  }
+
+  function saveMultiVoicePrefs() {
+    chrome.storage.local.set({
+      multi_voice_enabled: Boolean(state.multiVoiceEnabled),
+      multi_voice_ids: Array.isArray(state.multiVoiceIds) ? state.multiVoiceIds : [],
+      auto_voice_subfolder: state.autoVoiceSubfolder !== false,
+      include_voice_in_name: Boolean(state.includeVoiceInName)
+    });
+  }
+
+  function resolveVoiceNameById(voiceId) {
+    const id = String(voiceId || '').trim();
+    if (!id) return '';
+    const v = (Array.isArray(state.voiceList) ? state.voiceList : []).find(item => item && item.voice_id === id);
+    if (v && v.name) return String(v.name);
+    if (ui.voice && ui.voice.options) {
+      const opt = Array.from(ui.voice.options).find(o => o.value === id);
+      if (opt && opt.textContent) return opt.textContent.replace(/\s*\(#\d+\s*·.*\)$/, '').trim();
+    }
+    return state.lastSelectedVoiceName && ((ui.voice && ui.voice.value === id) || (ui.customVoiceId && ui.customVoiceId.value.trim() === id))
+      ? state.lastSelectedVoiceName
+      : id;
+  }
+
+  function getSelectedMultiVoiceTargets() {
+    const ids = Array.isArray(state.multiVoiceIds) ? state.multiVoiceIds : [];
+    const seen = new Set();
+    const out = [];
+    for (const rawId of ids) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ voiceId: id, voiceName: resolveVoiceNameById(id) || id });
+    }
+    return out;
+  }
+
+  function renderMultiVoiceControls() {
+    if (!ui.multiVoiceList || !ui.multiVoiceSummary) return;
+    if (ui.multiVoicePanel) ui.multiVoicePanel.classList.toggle('hidden', !state.multiVoiceEnabled);
+    const checkedSet = new Set(Array.isArray(state.multiVoiceIds) ? state.multiVoiceIds : []);
+    const hiddenSet = new Set(Array.isArray(state.hiddenVoiceIds) ? state.hiddenVoiceIds : []);
+    const query = ui.multiVoiceSearch ? ui.multiVoiceSearch.value.trim().toLowerCase() : '';
+    const rawList = (Array.isArray(state.voiceList) ? state.voiceList : []).filter(v => v && v.voice_id && !hiddenSet.has(v.voice_id));
+    const items = [];
+    const seen = new Set();
+    for (const v of rawList) {
+      if (seen.has(v.voice_id)) continue;
+      seen.add(v.voice_id);
+      items.push({ id: v.voice_id, name: String(v.name || v.voice_id), category: v.category || '' });
+    }
+    for (const id of checkedSet) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        items.unshift({ id, name: resolveVoiceNameById(id) || id, category: 'custom' });
+      }
+    }
+    items.sort((a, b) => (a.category === 'premade' ? 1 : 0) - (b.category === 'premade' ? 1 : 0) || a.name.localeCompare(b.name));
+    const visible = items.filter(item => !query || checkedSet.has(item.id) || item.name.toLowerCase().includes(query) || item.id.toLowerCase().includes(query));
+    ui.multiVoiceList.replaceChildren();
+    if (!visible.length) {
+      const tip = document.createElement('div');
+      tip.className = 'empty-tip';
+      tip.textContent = items.length ? '无匹配声音' : '暂无可用声音，请先刷新声音列表';
+      ui.multiVoiceList.appendChild(tip);
+    } else {
+      for (const item of visible) {
+        const row = document.createElement('div');
+        const isChecked = checkedSet.has(item.id);
+        row.className = 'multi-voice-item' + (isChecked ? ' checked' : '');
+        const label = document.createElement('label');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = item.id;
+        cb.checked = isChecked;
+        cb.addEventListener('change', () => {
+          const next = new Set(state.multiVoiceIds || []);
+          if (cb.checked) next.add(item.id);
+          else next.delete(item.id);
+          state.multiVoiceIds = [...next];
+          saveMultiVoicePrefs();
+          renderMultiVoiceControls();
+        });
+        const span = document.createElement('span');
+        span.className = 'multi-voice-name';
+        span.textContent = (item.category === 'premade' ? '' : '★ ') + item.name;
+        span.title = `${item.name} (${item.id})`;
+        label.appendChild(cb);
+        label.appendChild(span);
+        row.appendChild(label);
+        ui.multiVoiceList.appendChild(row);
+      }
+    }
+    const selectedCount = getSelectedMultiVoiceTargets().length;
+    ui.multiVoiceSummary.textContent = state.multiVoiceEnabled ? `已选 ${selectedCount} 个声音` : '单声模式';
+    updateStats();
+  }
+
+  if (ui.multiVoiceToggle) {
+    ui.multiVoiceToggle.addEventListener('change', () => {
+      state.multiVoiceEnabled = Boolean(ui.multiVoiceToggle.checked);
+      if (state.multiVoiceEnabled) {
+        if (!state.multiVoiceIds.length) {
+          const cur = (ui.customVoiceId && ui.customVoiceId.value.trim()) || (ui.voice && ui.voice.value);
+          if (cur && !cur.includes('请先') && !cur.includes('加载')) state.multiVoiceIds = [cur];
+        }
+        if (ui.includeVoiceInName && !ui.includeVoiceInName.checked && state.includeVoiceInName === false) {
+          state.includeVoiceInName = true;
+          ui.includeVoiceInName.checked = true;
+        }
+      }
+      saveMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
+  }
+  if (ui.autoVoiceSubfolder) {
+    ui.autoVoiceSubfolder.addEventListener('change', () => {
+      state.autoVoiceSubfolder = Boolean(ui.autoVoiceSubfolder.checked);
+      saveMultiVoicePrefs();
+    });
+  }
+  if (ui.includeVoiceInName) {
+    ui.includeVoiceInName.addEventListener('change', () => {
+      state.includeVoiceInName = Boolean(ui.includeVoiceInName.checked);
+      saveMultiVoicePrefs();
+    });
+  }
+  if (ui.multiVoiceSearch) {
+    ui.multiVoiceSearch.addEventListener('input', renderMultiVoiceControls);
+  }
+  if (ui.multiVoiceSelectAllBtn) {
+    ui.multiVoiceSelectAllBtn.addEventListener('click', () => {
+      const checkboxes = ui.multiVoiceList ? ui.multiVoiceList.querySelectorAll('input[type="checkbox"]') : [];
+      const next = new Set(state.multiVoiceIds || []);
+      for (const cb of checkboxes) if (cb.value) next.add(cb.value);
+      state.multiVoiceIds = [...next];
+      saveMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
+  }
+  if (ui.multiVoiceClearBtn) {
+    ui.multiVoiceClearBtn.addEventListener('click', () => {
+      state.multiVoiceIds = [];
+      saveMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
+  }
+  if (ui.multiVoiceSyncCurBtn) {
+    ui.multiVoiceSyncCurBtn.addEventListener('click', () => {
+      const cur = (ui.customVoiceId && ui.customVoiceId.value.trim()) || (ui.voice && ui.voice.value);
+      if (!cur || cur.includes('请先') || cur.includes('加载')) return;
+      const next = new Set(state.multiVoiceIds || []);
+      next.add(cur);
+      state.multiVoiceIds = [...next];
+      saveMultiVoicePrefs();
+      renderMultiVoiceControls();
+    });
   }
 
   async function loadVoices(key, savedId = null) {
@@ -2581,17 +2846,30 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     
+    const voiceCount = state.multiVoiceEnabled ? getSelectedMultiVoiceTargets().length : 1;
+    const activeCardsCount = cards.filter(card => {
+      const ta = card.querySelector('textarea');
+      return ta && ta.value.trim().length > 0;
+    }).length;
+    const defaultGenLabel = (state.multiVoiceEnabled && voiceCount > 0 && activeCardsCount > 0)
+      ? `🚀 开始多声音生成 (${voiceCount}声·共${activeCardsCount * voiceCount}条)`
+      : (state.multiVoiceEnabled ? `🚀 开始多声音生成 (${voiceCount}声)` : '🚀 批量生成');
+
     if (state.currentQuota > 0) {
       ui.remainChars.textContent = `剩余: ${state.currentQuota - total}`;
       const isOver = total > state.currentQuota;
-      ui.genBtn.disabled = isOver || total === 0;
+      ui.genBtn.disabled = isOver || total === 0 || (state.multiVoiceEnabled && voiceCount === 0);
       if (isOver) {
         ui.genBtn.textContent = '⚠️ 字数超额';
         ui.genBtn.style.background = 'var(--danger)';
       } else {
-        ui.genBtn.textContent = '🚀 批量生成';
+        ui.genBtn.textContent = defaultGenLabel;
         ui.genBtn.style.background = '';
       }
+    } else {
+      ui.genBtn.disabled = total === 0 || (state.multiVoiceEnabled && voiceCount === 0);
+      ui.genBtn.textContent = defaultGenLabel;
+      ui.genBtn.style.background = '';
     }
   }
 
